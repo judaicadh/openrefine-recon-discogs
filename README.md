@@ -1,0 +1,47 @@
+# openrefine-recon-discogs
+
+An [OpenRefine reconciliation service](https://reconciliation-api.github.io/specs/latest/)
+for [Discogs](https://www.discogs.com) releases and masters, with supporting
+columns bound as **structured search filters** — not just fuzzy hints.
+
+Built for [Shira](https://shira.wikibase.cloud) (Jewish & Yiddish LP recordings,
+Penn Libraries Judaica DH), generic for any music catalog.
+
+## Quick start
+
+```bash
+pip install -r requirements.txt
+
+# EITHER a personal token (discogs.com → Settings → Developers):
+export DISCOGS_TOKEN="..."
+# OR your app's consumer key/secret:
+export DISCOGS_KEY="..." ; export DISCOGS_SECRET="..."
+
+python recon_discogs.py
+```
+
+OpenRefine → Reconcile → Add standard service →
+`http://localhost:8766/reconcile`
+
+## Usage notes
+
+- Two types: **release** (a specific pressing — usually right for cataloged
+  physical LPs) and **master** (the abstract album).
+- Bind columns via **As property** (the box autocompletes): `artist`,
+  `year`, `label`, `catno`, `country`, `format`, `barcode`. These become
+  real Discogs search parameters, narrowing the candidate pool itself.
+- An exact catalog-number match (whitespace-insensitive) adds +15 to the
+  score; year agreement +5. Catno + artist is close to a unique key for LPs.
+- If strict filters return nothing, a loose free-text retry runs
+  automatically (and is logged).
+- Data extension: `discogs_id`, `master_id`, `year`, `labels`, `catno`,
+  `country`, `formats`, `genres`, `styles`, `discogs_url`, `tracklist_json`.
+- Self-throttles to Discogs limits (60 req/min authenticated, 25 anonymous).
+
+## Tests
+
+`pip install pytest && pytest` — fully offline, the Discogs API is mocked.
+
+## License
+
+MIT
