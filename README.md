@@ -34,6 +34,15 @@ OpenRefine → Reconcile → Add standard service →
   insensitive (`R 25156` = `r-25156` = `R25156`); an exact match scores 100,
   a prefix match (reissue suffixes like `-2`) scores 90, and any bound
   `artist`/`year` refines ties.
+  - **Bind your label column too.** A catalog number alone is *not* unique
+    on Discogs — every label has its own `R-1`. `label` + `catno` together
+    is the real key, so binding the label column dramatically improves
+    precision and surfaces the right pressing above near-misses like `R-10`.
+  - The scorer is token-aware: if a query carries extra words (e.g. typing
+    `rachel recordings r-1` into the manual search box), the catno token is
+    still matched. When a strict `catno` search returns nothing, the service
+    automatically falls back to a Discogs full-text search over
+    label + catno + title.
 - Bind columns via **As property** (the box autocompletes): `artist`,
   `year`, `label`, `catno`, `country`, `format`, `barcode`. These become
   real Discogs search parameters, narrowing the candidate pool itself.

@@ -123,3 +123,39 @@ def test_catno_type_routes_to_catno_param(client):
     top = r.get_json()["q0"]["result"][0]
     assert top["id"] == "release/1111"
     assert top["match"] is True
+
+
+def test_catno_query_with_extra_words_still_matches():
+    # manual search box: 'rachel recordings r-1' should still score the R-1 release 100
+    assert recon_discogs.score_catno("rachel recordings r-1", {}, {"catno": "R-1"}) == 100.0
+
+
+def test_catno_exact_outranks_prefix():
+    exact = recon_discogs.score_catno("R-1", {}, {"catno": "R-1"})
+    prefix = recon_discogs.score_catno("R-1", {}, {"catno": "R-10"})
+    assert exact == 100.0 and prefix == 90.0 and exact > prefix
+
+
+def test_catno_empty_catno_search_falls_back_to_freetext():
+    rachel = {"id": 5001, "title": "Cantor - Songs", "catno": "R-1",
+              "label": ["Rachel Recordings"], "year": "1955", "country": "US"}
+    calls = []
+
+    def fake_get(path, params=None):
+        calls.append(dict(params or {}))
+        if path != "/database/search":
+            return None
+        if "catno" in params and "q" not in params:
+            return {"results": []}            # strict catno search misses
+        return {"results": [rachel]}          # free-text fallback finds it
+
+    import unittest.mock as mock
+    with mock.patch.object(recon_discogs, "discogs_get", side_effect=fake_get):
+        recon_discogs._release_cache.clear()
+        client = recon_discogs.app.test_client()
+        q = {"q0": {"query": "rachel recordings r-1", "type": "catno"}}
+        r = client.post("/reconcile", data={"queries": json.dumps(q)})
+    # a free-text (q=) fallback call must have happened
+    assert any("q" in c for c in calls)
+    top = r.get_json()["q0"]["result"][0]
+    assert top["id"] == "release/5001" and top["match"] is True

@@ -147,17 +147,28 @@ def norm_catno(s: str) -> str:
 
 
 def score_catno(query_catno: str, bound: dict, cand: dict) -> float:
-    """Scoring when the reconciled cell IS a catalog number."""
-    q = norm_catno(query_catno)
+    """Scoring when the reconciled cell IS a catalog number.
+
+    The query may be a clean catno ('R-1'), or it may carry extra words —
+    e.g. the manual search box where someone typed 'rachel recordings r-1'.
+    So we compare the candidate catno against the whole normalized query AND
+    each whitespace token of it, taking the best."""
     c = norm_catno(cand.get("catno", ""))
-    if not q or not c:
+    q_full = norm_catno(query_catno)
+    tokens = [norm_catno(t) for t in re.split(r"\s+", query_catno)]
+    candidates_q = [t for t in ([q_full] + tokens) if t]
+
+    if not c or not candidates_q:
         base = 0.0
-    elif q == c:
+    elif c in candidates_q:                       # exact match to query or a token
         base = 100.0
-    elif c.startswith(q) or q.startswith(c):
-        base = 90.0          # one is a prefix of the other (suffix variants)
+    elif any(c.startswith(t) or t.startswith(c) for t in candidates_q):
+        base = 90.0                               # prefix (reissue suffixes like -2)
+    elif any(c in t or t in c for t in candidates_q):
+        base = 85.0                               # one contains the other
     else:
-        base = float(fuzz.ratio(q, c))
+        base = float(max(fuzz.ratio(c, t) for t in candidates_q))
+
     # supporting evidence still refines/breaks ties
     if bound.get("artist"):
         cand_title = cand.get("title", "")
@@ -212,7 +223,7 @@ def reconcile_one(q: dict) -> dict:
     catno_mode = (qtype == "catno")
     result_type = "release" if catno_mode else qtype
 
-    params = {"type": result_type, "per_page": 10}
+    params = {"type": result_type, "per_page": 50 if catno_mode else 10}
     if catno_mode:
         params["catno"] = query_title
     else:
@@ -231,10 +242,12 @@ def reconcile_one(q: dict) -> dict:
     # If structured filters were too strict and returned nothing, retry looser.
     if not hits and (catno_mode or any(bound.values())):
         if catno_mode:
-            # drop the supporting filters but keep the catno — a bare catno
-            # search is still quite precise.
+            # A bare catno like "R-1" is non-unique across labels, and the
+            # typed string may carry the label name ("rachel recordings r-1").
+            # Fall back to Discogs full-text over label+catno+title.
+            terms = " ".join(t for t in [bound.get("label", ""), query_title] if t)
             loose = discogs_get("/database/search", {
-                "catno": query_title, "type": "release", "per_page": 10,
+                "q": terms or query_title, "type": "release", "per_page": 50,
             })
         else:
             loose = discogs_get("/database/search", {
