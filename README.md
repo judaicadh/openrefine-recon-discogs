@@ -27,6 +27,13 @@ OpenRefine → Reconcile → Add standard service →
 
 - Two types: **release** (a specific pressing — usually right for cataloged
   physical LPs) and **master** (the abstract album).
+- A third type, **catno**, treats the reconciled cell itself as a catalog
+  number (searched via Discogs's `catno` parameter, returning releases).
+  Pick it when your primary column *is* the catalog number — for LPs this
+  is often the cleanest near-unique key. Matching is spacing/case/punctuation
+  insensitive (`R 25156` = `r-25156` = `R25156`); an exact match scores 100,
+  a prefix match (reissue suffixes like `-2`) scores 90, and any bound
+  `artist`/`year` refines ties.
 - Bind columns via **As property** (the box autocompletes): `artist`,
   `year`, `label`, `catno`, `country`, `format`, `barcode`. These become
   real Discogs search parameters, narrowing the candidate pool itself.

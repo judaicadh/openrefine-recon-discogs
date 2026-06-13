@@ -84,3 +84,42 @@ def test_data_extension(client):
     assert rows["catno"][0]["str"] == "R 25156"
     assert rows["styles"][0]["str"] == "Yiddish"
     assert json.loads(rows["tracklist_json"][0]["str"])[0]["position"] == "A1"
+
+
+def test_catno_type_in_manifest(client):
+    m = client.get("/reconcile").get_json()
+    assert "catno" in [t["id"] for t in m["defaultTypes"]]
+
+
+def test_catno_normalization():
+    assert recon_discogs.norm_catno("R 25156") == recon_discogs.norm_catno("r-25156")
+    assert recon_discogs.norm_catno("R25156") == "r25156"
+
+
+def test_catno_scoring_exact_and_prefix():
+    exact = recon_discogs.score_catno("R-25156", {}, {"catno": "R 25156"})
+    prefix = recon_discogs.score_catno("R25156", {}, {"catno": "R 25156-2"})
+    assert exact == 100.0
+    assert 85 <= prefix < 100
+
+
+def test_catno_type_routes_to_catno_param(client):
+    # capture params passed to the (mocked) search
+    seen = {}
+    orig = recon_discogs.discogs_get
+
+    def spy(path, params=None):
+        if path == "/database/search":
+            seen.update(params or {})
+        return orig(path, params)
+
+    import unittest.mock as mock
+    with mock.patch.object(recon_discogs, "discogs_get", side_effect=spy):
+        q = {"q0": {"query": "r-25156", "type": "catno",
+                    "properties": [{"pid": "artist", "v": "Barry Sisters"}]}}
+        r = client.post("/reconcile", data={"queries": json.dumps(q)})
+    assert seen.get("catno") == "r-25156"
+    assert seen.get("type") == "release"
+    top = r.get_json()["q0"]["result"][0]
+    assert top["id"] == "release/1111"
+    assert top["match"] is True

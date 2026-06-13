@@ -140,6 +140,35 @@ def prop_value(props: list, pid: str) -> str:
     return ""
 
 
+def norm_catno(s: str) -> str:
+    """Catalog numbers vary in spacing/case/punctuation across sources
+    ('R 25156', 'R-25156', 'r25156' are the same). Collapse to compare."""
+    return re.sub(r"[^a-z0-9]", "", (s or "").lower())
+
+
+def score_catno(query_catno: str, bound: dict, cand: dict) -> float:
+    """Scoring when the reconciled cell IS a catalog number."""
+    q = norm_catno(query_catno)
+    c = norm_catno(cand.get("catno", ""))
+    if not q or not c:
+        base = 0.0
+    elif q == c:
+        base = 100.0
+    elif c.startswith(q) or q.startswith(c):
+        base = 90.0          # one is a prefix of the other (suffix variants)
+    else:
+        base = float(fuzz.ratio(q, c))
+    # supporting evidence still refines/breaks ties
+    if bound.get("artist"):
+        cand_title = cand.get("title", "")
+        cand_artist = cand_title.split(" - ", 1)[0] if " - " in cand_title else ""
+        a = fuzz.token_set_ratio(normalize(bound["artist"]), normalize(cand_artist))
+        base = 0.85 * base + 0.15 * a
+    if bound.get("year") and str(cand.get("year", "")) == bound["year"]:
+        base = min(100.0, base + 3)
+    return base
+
+
 def score_candidate(query_title: str, bound: dict, cand: dict) -> float:
     # Discogs search result "title" is usually "Artist - Release Title"
     cand_title = cand.get("title", "")
@@ -178,25 +207,40 @@ def reconcile_one(q: dict) -> dict:
 
     bound = {pid: prop_value(q.get("properties"), pid) for pid in FILTER_PROPS}
 
-    params = {"release_title": query_title, "type": qtype, "per_page": 10}
+    # "catno" is a search mode, not a Discogs entity type: the cell value is a
+    # catalog number, searched via the catno parameter. Results are releases.
+    catno_mode = (qtype == "catno")
+    result_type = "release" if catno_mode else qtype
+
+    params = {"type": result_type, "per_page": 10}
+    if catno_mode:
+        params["catno"] = query_title
+    else:
+        params["release_title"] = query_title
     for pid in FILTER_PROPS:
         if bound[pid]:
             params[pid] = bound[pid]
 
     data = discogs_get("/database/search", params)
     hits = (data or {}).get("results", [])
-    log.info("search %r (filters %s) -> %d hits",
-             query_title,
+    log.info("search %r [%s] (filters %s) -> %d hits",
+             query_title, "catno" if catno_mode else "title",
              {k: v for k, v in bound.items() if v} or "none",
              len(hits))
 
-    # If structured filters were too strict and returned nothing,
-    # retry with a looser free-text query.
-    if not hits and any(bound.values()):
-        loose = discogs_get("/database/search", {
-            "q": f"{bound.get('artist','')} {query_title}".strip(),
-            "type": qtype, "per_page": 10,
-        })
+    # If structured filters were too strict and returned nothing, retry looser.
+    if not hits and (catno_mode or any(bound.values())):
+        if catno_mode:
+            # drop the supporting filters but keep the catno — a bare catno
+            # search is still quite precise.
+            loose = discogs_get("/database/search", {
+                "catno": query_title, "type": "release", "per_page": 10,
+            })
+        else:
+            loose = discogs_get("/database/search", {
+                "q": f"{bound.get('artist','')} {query_title}".strip(),
+                "type": qtype, "per_page": 10,
+            })
         hits = (loose or {}).get("results", [])
         log.info("  loose retry -> %d hits", len(hits))
 
@@ -205,7 +249,10 @@ def reconcile_one(q: dict) -> dict:
         cid = cand.get("id")
         if cid is None:
             continue
-        score = score_candidate(query_title, bound, cand)
+        if catno_mode:
+            score = score_catno(query_title, bound, cand)
+        else:
+            score = score_candidate(query_title, bound, cand)
         name = cand.get("title", "")
         bits = [str(cand.get("year") or ""),
                 ", ".join(cand.get("label") or [])[:40],
@@ -215,9 +262,9 @@ def reconcile_one(q: dict) -> dict:
         if extra:
             name = f"{name} ({extra})"
         results.append({
-            "id": f"{qtype}/{cid}",
+            "id": f"{result_type}/{cid}",
             "name": name,
-            "type": [{"id": qtype, "name": qtype.capitalize()}],
+            "type": [{"id": result_type, "name": result_type.capitalize()}],
             "score": round(score, 1),
             "match": score >= 95,
         })
@@ -314,6 +361,7 @@ MANIFEST = {
     "defaultTypes": [
         {"id": "release", "name": "Release"},
         {"id": "master", "name": "Master"},
+        {"id": "catno", "name": "Catalog # (search by catalog number)"},
     ],
     "view": {"url": "https://www.discogs.com/{{id}}"},
     "preview": {
