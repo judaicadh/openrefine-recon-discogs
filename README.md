@@ -1,7 +1,7 @@
 # openrefine-recon-discogs
 
 An [OpenRefine reconciliation service](https://reconciliation-api.github.io/specs/latest/)
-for [Discogs](https://www.discogs.com) releases and masters, with supporting
+for [Discogs](https://www.discogs.com) releases, masters, and labels, with supporting
 columns bound as **structured search filters** — not just fuzzy hints.
 
 Built for [Shira](https://shira.wikibase.cloud) (Jewish & Yiddish LP recordings,
@@ -27,6 +27,10 @@ OpenRefine → Reconcile → Add standard service →
 
 - Two types: **release** (a specific pressing — usually right for cataloged
   physical LPs) and **master** (the abstract album).
+- A **label** type reconciles a column of record-label / imprint names
+  against Discogs labels (searched by name). Data extension then offers
+  label fields: `profile`, `parent_label`, `sublabels`, `urls`,
+  `contact_info`, `discogs_id`, `discogs_url`.
 - A third type, **catno**, treats the reconciled cell itself as a catalog
   number (searched via Discogs's `catno` parameter, returning releases).
   Pick it when your primary column *is* the catalog number — for LPs this

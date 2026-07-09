@@ -26,6 +26,7 @@ property name (artist, year, label, catno, ...) in the "As property" box.
 Types:
     release (default) — a specific pressing/edition
     master            — the abstract album grouping all pressings
+    label             — a record label / imprint
 
 Data extension (Add columns from reconciled values) offers:
     discogs_id, master_id, year, labels, catno, country, formats,
@@ -146,6 +147,20 @@ def norm_catno(s: str) -> str:
     return re.sub(r"[^a-z0-9]", "", (s or "").lower())
 
 
+def has_catno_match(query_catno: str, hits: list) -> bool:
+    """True if some candidate's catno strongly matches a token of the query.
+    Used to decide whether a strict `catno=` search actually found the right
+    pressing, or just returned weak noise we should supplement with free-text."""
+    tokens = {norm_catno(t) for t in re.split(r"\s+", query_catno)}
+    tokens.add(norm_catno(query_catno))
+    tokens = {t for t in tokens if t}
+    for h in hits:
+        c = norm_catno(h.get("catno", ""))
+        if c and any(c == t or c.startswith(t) or t.startswith(c) for t in tokens):
+            return True
+    return False
+
+
 def score_catno(query_catno: str, bound: dict, cand: dict) -> float:
     """Scoring when the reconciled cell IS a catalog number.
 
@@ -169,15 +184,32 @@ def score_catno(query_catno: str, bound: dict, cand: dict) -> float:
     else:
         base = float(max(fuzz.ratio(c, t) for t in candidates_q))
 
-    # supporting evidence still refines/breaks ties
+    # Supporting evidence refines/breaks ties but never overrides the catalog
+    # number: it stays the strict, dominant signal (weight 0.85), while the
+    # artist and label names are matched *loosely* (weight 0.15) — so a bound
+    # label of "Pathé" still counts as a hit on "Pathé Actuelle".
+    support = []
     if bound.get("artist"):
         cand_title = cand.get("title", "")
         cand_artist = cand_title.split(" - ", 1)[0] if " - " in cand_title else ""
-        a = fuzz.token_set_ratio(normalize(bound["artist"]), normalize(cand_artist))
-        base = 0.85 * base + 0.15 * a
+        support.append(fuzz.token_set_ratio(normalize(bound["artist"]),
+                                            normalize(cand_artist)))
+    if bound.get("label"):
+        cand_label = ", ".join(cand.get("label") or [])
+        support.append(fuzz.token_set_ratio(normalize(bound["label"]),
+                                            normalize(cand_label)))
+    if support:
+        base = 0.85 * base + 0.15 * (sum(support) / len(support))
     if bound.get("year") and str(cand.get("year", "")) == bound["year"]:
         base = min(100.0, base + 3)
     return base
+
+
+def score_label(query_name: str, cand: dict) -> float:
+    """Scoring when reconciling against Discogs labels. The search result
+    'title' is the label name (sometimes with a disambiguation suffix like
+    'Columbia (2)', which normalize() strips)."""
+    return fuzz.token_set_ratio(normalize(query_name), normalize(cand.get("title", "")))
 
 
 def score_candidate(query_title: str, bound: dict, cand: dict) -> float:
@@ -207,6 +239,19 @@ def score_candidate(query_title: str, bound: dict, cand: dict) -> float:
 
 # --- reconciliation core ----------------------------------------------------
 
+def candidate_name_desc(cand: dict, is_label: bool) -> tuple[str, str]:
+    """Display name + a one-line disambiguating description for a Discogs
+    search hit. Shared by reconciliation results and the entity-suggest list."""
+    name = cand.get("title", "")
+    if is_label:
+        return name, ""
+    bits = [str(cand.get("year") or ""),
+            ", ".join(cand.get("label") or [])[:40],
+            cand.get("catno") or "",
+            cand.get("country") or ""]
+    return name, " · ".join(b for b in bits if b)
+
+
 def reconcile_one(q: dict) -> dict:
     query_title = q.get("query", "")
     limit = q.get("limit") or 5
@@ -221,40 +266,56 @@ def reconcile_one(q: dict) -> dict:
     # "catno" is a search mode, not a Discogs entity type: the cell value is a
     # catalog number, searched via the catno parameter. Results are releases.
     catno_mode = (qtype == "catno")
+    label_mode = (qtype == "label")
     result_type = "release" if catno_mode else qtype
 
-    params = {"type": result_type, "per_page": 50 if catno_mode else 10}
-    if catno_mode:
-        params["catno"] = query_title
+    if label_mode:
+        # Labels are searched by name via the full-text q parameter; the
+        # release-oriented filters (year, catno, ...) don't apply here.
+        params = {"type": "label", "q": query_title, "per_page": 10}
     else:
-        params["release_title"] = query_title
-    for pid in FILTER_PROPS:
-        if bound[pid]:
-            params[pid] = bound[pid]
+        params = {"type": result_type, "per_page": 50 if catno_mode else 10}
+        if catno_mode:
+            params["catno"] = query_title
+        else:
+            params["release_title"] = query_title
+        for pid in FILTER_PROPS:
+            if bound[pid]:
+                params[pid] = bound[pid]
 
     data = discogs_get("/database/search", params)
     hits = (data or {}).get("results", [])
+    mode = "label" if label_mode else ("catno" if catno_mode else "title")
     log.info("search %r [%s] (filters %s) -> %d hits",
-             query_title, "catno" if catno_mode else "title",
+             query_title, mode,
              {k: v for k, v in bound.items() if v} or "none",
              len(hits))
 
-    # If structured filters were too strict and returned nothing, retry looser.
-    if not hits and (catno_mode or any(bound.values())):
+    # Fall back to a Discogs full-text (q=) search when the strict search came
+    # up empty — or, for catno mode, when it returned hits but none whose
+    # catalog number actually matches (e.g. the cell was "Pathé 03673", where
+    # the label word defeats a strict catno= lookup). Label search is already a
+    # bare name query, so there is nothing to loosen.
+    need_loose = not label_mode and (
+        not hits or (catno_mode and not has_catno_match(query_title, hits)))
+    if need_loose:
         if catno_mode:
-            # A bare catno like "R-1" is non-unique across labels, and the
-            # typed string may carry the label name ("rachel recordings r-1").
-            # Fall back to Discogs full-text over label+catno+title.
+            # A bare catno like "R-1" is non-unique across labels, and the typed
+            # string may carry the label name ("rachel recordings r-1"). Search
+            # full-text over label + catno + title, then merge with strict hits.
             terms = " ".join(t for t in [bound.get("label", ""), query_title] if t)
             loose = discogs_get("/database/search", {
                 "q": terms or query_title, "type": "release", "per_page": 50,
             })
+            extra = (loose or {}).get("results", [])
+            seen = {h.get("id") for h in hits}
+            hits = hits + [h for h in extra if h.get("id") not in seen]
         else:
             loose = discogs_get("/database/search", {
                 "q": f"{bound.get('artist','')} {query_title}".strip(),
                 "type": qtype, "per_page": 10,
             })
-        hits = (loose or {}).get("results", [])
+            hits = (loose or {}).get("results", []) or hits
         log.info("  loose retry -> %d hits", len(hits))
 
     results = []
@@ -262,16 +323,13 @@ def reconcile_one(q: dict) -> dict:
         cid = cand.get("id")
         if cid is None:
             continue
-        if catno_mode:
+        if label_mode:
+            score = score_label(query_title, cand)
+        elif catno_mode:
             score = score_catno(query_title, bound, cand)
         else:
             score = score_candidate(query_title, bound, cand)
-        name = cand.get("title", "")
-        bits = [str(cand.get("year") or ""),
-                ", ".join(cand.get("label") or [])[:40],
-                cand.get("catno") or "",
-                cand.get("country") or ""]
-        extra = " · ".join(b for b in bits if b)
+        name, extra = candidate_name_desc(cand, label_mode)
         if extra:
             name = f"{name} ({extra})"
         results.append({
@@ -303,6 +361,17 @@ EXTEND_PROPS = [
     {"id": "tracklist_json", "name": "Tracklist (JSON: position/title/duration)"},
 ]
 
+# Labels are a different entity, so they get their own extension properties.
+LABEL_EXTEND_PROPS = [
+    {"id": "discogs_id", "name": "Discogs ID"},
+    {"id": "profile", "name": "Profile"},
+    {"id": "parent_label", "name": "Parent label"},
+    {"id": "sublabels", "name": "Sublabels"},
+    {"id": "urls", "name": "URLs"},
+    {"id": "contact_info", "name": "Contact info"},
+    {"id": "discogs_url", "name": "Discogs URL"},
+]
+
 
 def get_entity_cached(entity_id: str) -> dict | None:
     """entity_id like 'release/123' or 'master/456'."""
@@ -310,7 +379,9 @@ def get_entity_cached(entity_id: str) -> dict | None:
         if entity_id in _release_cache:
             return _release_cache[entity_id]
     kind, _, num = entity_id.partition("/")
-    path = f"/{'releases' if kind == 'release' else 'masters'}/{num}"
+    collection = {"release": "releases", "master": "masters", "label": "labels"}.get(
+        kind, "releases")
+    path = f"/{collection}/{num}"
     data = discogs_get(path)
     if data is not None:
         with _cache_lock:
@@ -351,6 +422,16 @@ def extend_entity(entity_id: str, prop_ids: list[str]) -> dict:
             values[pid] = s(", ".join(d.get("genres") or []))
         elif pid == "styles":
             values[pid] = s(", ".join(d.get("styles") or []))
+        elif pid == "profile":
+            values[pid] = s(d.get("profile"))
+        elif pid == "parent_label":
+            values[pid] = s((d.get("parent_label") or {}).get("name"))
+        elif pid == "sublabels":
+            values[pid] = s(", ".join(sl.get("name", "") for sl in d.get("sublabels") or []))
+        elif pid == "urls":
+            values[pid] = s(", ".join(d.get("urls") or []))
+        elif pid == "contact_info":
+            values[pid] = s(d.get("contact_info"))
         elif pid == "discogs_url":
             values[pid] = s(d.get("uri") or f"https://www.discogs.com/{kind}/{num}")
         elif pid == "tracklist_json":
@@ -374,6 +455,7 @@ MANIFEST = {
     "defaultTypes": [
         {"id": "release", "name": "Release"},
         {"id": "master", "name": "Master"},
+        {"id": "label", "name": "Label"},
         {"id": "catno", "name": "Catalog # (search by catalog number)"},
     ],
     "view": {"url": "https://www.discogs.com/{{id}}"},
@@ -383,6 +465,11 @@ MANIFEST = {
         "height": 130,
     },
     "suggest": {
+        "entity": {
+            "service_url": f"http://localhost:{PORT}",
+            "service_path": "/reconcile/suggest/entity",
+            "flyout_service_path": "/reconcile/flyout/entity",
+        },
         "property": {
             "service_url": f"http://localhost:{PORT}",
             "service_path": "/reconcile/suggest/property",
@@ -429,8 +516,9 @@ def reconcile():
         payload = json.loads(extend)
         prop_ids = [p["id"] for p in payload.get("properties", [])]
         rows = {eid: extend_entity(eid, prop_ids) for eid in payload.get("ids", [])}
+        known = {p["id"]: p for p in EXTEND_PROPS + LABEL_EXTEND_PROPS}
         return jsonp_or_json({
-            "meta": [p for p in EXTEND_PROPS if p["id"] in prop_ids],
+            "meta": [known[pid] for pid in prop_ids if pid in known],
             "rows": rows,
         })
 
@@ -453,15 +541,61 @@ def suggest_property():
 @app.route("/reconcile/propose_properties")
 def propose_properties():
     qtype = request.args.get("type", "release")
-    return jsonp_or_json({"type": qtype, "properties": EXTEND_PROPS})
+    props = LABEL_EXTEND_PROPS if qtype == "label" else EXTEND_PROPS
+    return jsonp_or_json({"type": qtype, "properties": props})
 
 
-@app.route("/reconcile/preview")
-def preview():
-    entity_id = request.args.get("id", "")
+SUGGESTABLE_TYPES = {"release", "master", "label"}
+
+
+@app.route("/reconcile/suggest/entity")
+def suggest_entity():
+    """Autocomplete for manual matching ("search for match" in OpenRefine):
+    given a typed prefix, return live Discogs candidates."""
+    prefix = (request.args.get("prefix") or "").strip()
+    qtype = request.args.get("type") or "release"
+    if qtype == "catno":          # catno is a search mode; entities are releases
+        qtype = "release"
+    if qtype not in SUGGESTABLE_TYPES:
+        qtype = "release"
+    if not prefix:
+        return jsonp_or_json({"result": []})
+
+    data = discogs_get("/database/search",
+                       {"q": prefix, "type": qtype, "per_page": 10})
+    result = []
+    for cand in (data or {}).get("results", []):
+        cid = cand.get("id")
+        if cid is None:
+            continue
+        name, desc = candidate_name_desc(cand, qtype == "label")
+        item = {"id": f"{qtype}/{cid}", "name": name}
+        if desc:
+            item["description"] = desc
+        result.append(item)
+    return jsonp_or_json({"result": result})
+
+
+def preview_html(entity_id: str) -> str:
     d = get_entity_cached(entity_id)
     if d is None:
         return "<html><body>Not found</body></html>"
+
+    if entity_id.partition("/")[0] == "label":
+        thumb = d.get("thumb") or ((d.get("images") or [{}])[0].get("uri150", ""))
+        profile = (d.get("profile") or "")[:200]
+        sublabels = ", ".join(sl.get("name", "") for sl in d.get("sublabels") or [])
+        parent = (d.get("parent_label") or {}).get("name", "")
+        meta = " · ".join(b for b in [f"parent: {parent}" if parent else "",
+                                      f"{len(d.get('sublabels') or [])} sublabels"
+                                      if sublabels else ""] if b)
+        return (
+            "<html><body style='font-family:sans-serif;font-size:13px;display:flex;gap:10px'>"
+            f"<img src='{thumb}' width='100' height='100' style='object-fit:cover'/>"
+            f"<div><b>{d.get('name','')}</b><br/>{meta}<br/>{profile}</div>"
+            "</body></html>"
+        )
+
     artists = ", ".join(a.get("name", "") for a in d.get("artists") or [])
     labels = ", ".join(
         f"{l.get('name','')} {l.get('catno','')}".strip()
@@ -475,6 +609,17 @@ def preview():
         f"{labels}<br/>{d.get('country','')} {d.get('year','')} · {n} tracks</div>"
         "</body></html>"
     )
+
+
+@app.route("/reconcile/preview")
+def preview():
+    return preview_html(request.args.get("id", ""))
+
+
+@app.route("/reconcile/flyout/entity")
+def flyout_entity():
+    entity_id = request.args.get("id", "")
+    return jsonp_or_json({"id": entity_id, "html": preview_html(entity_id)})
 
 
 if __name__ == "__main__":

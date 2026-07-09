@@ -136,6 +136,93 @@ def test_catno_exact_outranks_prefix():
     assert exact == 100.0 and prefix == 90.0 and exact > prefix
 
 
+def test_label_type_in_manifest(client):
+    m = client.get("/reconcile").get_json()
+    assert "label" in [t["id"] for t in m["defaultTypes"]]
+
+
+def test_label_type_routes_to_label_search():
+    fake_label_search = {"results": [
+        {"id": 7001, "title": "Roulette", "type": "label"},
+        {"id": 7002, "title": "Roulette Records (2)", "type": "label"},
+    ]}
+    seen = {}
+
+    def fake_get(path, params=None):
+        if path == "/database/search":
+            seen.update(params or {})
+            return fake_label_search
+        return None
+
+    import unittest.mock as mock
+    with mock.patch.object(recon_discogs, "discogs_get", side_effect=fake_get):
+        recon_discogs._release_cache.clear()
+        client = recon_discogs.app.test_client()
+        q = {"q0": {"query": "Roulette", "type": "label"}}
+        r = client.post("/reconcile", data={"queries": json.dumps(q)})
+    assert seen.get("type") == "label"
+    assert seen.get("q") == "Roulette"
+    assert "release_title" not in seen
+    top = r.get_json()["q0"]["result"][0]
+    assert top["id"] == "label/7001"
+    assert top["type"][0]["id"] == "label"
+    assert top["match"] is True
+
+
+def test_label_data_extension():
+    fake_label = {
+        "name": "Roulette",
+        "profile": "American record label founded in 1957.",
+        "parent_label": {"name": "EMI"},
+        "sublabels": [{"name": "Roulette Jazz"}, {"name": "Tico"}],
+        "urls": ["https://example.com/roulette"],
+        "contact_info": "NYC",
+        "uri": "https://www.discogs.com/label/7001",
+    }
+
+    def fake_get(path, params=None):
+        if path.startswith("/labels/"):
+            return fake_label
+        return None
+
+    import unittest.mock as mock
+    with mock.patch.object(recon_discogs, "discogs_get", side_effect=fake_get):
+        recon_discogs._release_cache.clear()
+        client = recon_discogs.app.test_client()
+        # propose_properties should return label-specific props for type=label
+        props = client.get("/reconcile/propose_properties?type=label").get_json()
+        assert "profile" in [p["id"] for p in props["properties"]]
+        extend = {"ids": ["label/7001"],
+                  "properties": [{"id": "profile"}, {"id": "parent_label"},
+                                 {"id": "sublabels"}, {"id": "discogs_url"}]}
+        r = client.post("/reconcile", data={"extend": json.dumps(extend)})
+    body = r.get_json()
+    rows = body["rows"]["label/7001"]
+    assert rows["profile"][0]["str"].startswith("American record label")
+    assert rows["parent_label"][0]["str"] == "EMI"
+    assert rows["sublabels"][0]["str"] == "Roulette Jazz, Tico"
+    assert rows["discogs_url"][0]["str"] == "https://www.discogs.com/label/7001"
+    assert "profile" in [m["id"] for m in body["meta"]]
+
+
+def test_catno_label_matches_loosely():
+    # bound label "Pathé" must count as a hit on a candidate labelled
+    # "Pathé Actuelle" (loose name match, exact number).
+    cand = {"catno": "03673", "label": ["Pathé Actuelle"], "title": "X - Y"}
+    score = recon_discogs.score_catno("03673", {"label": "Pathé"}, cand)
+    assert score == 100.0
+
+
+def test_catno_number_outranks_label():
+    # The number is strict and dominant: a perfect label on the WRONG number
+    # must never beat the right number with a so-so label.
+    right_num = {"catno": "03673", "label": ["Some Label"], "title": "A - B"}
+    wrong_num = {"catno": "99999", "label": ["Pathé Actuelle"], "title": "A - B"}
+    bound = {"label": "Pathé Actuelle"}
+    assert recon_discogs.score_catno("03673", bound, right_num) > \
+           recon_discogs.score_catno("03673", bound, wrong_num)
+
+
 def test_catno_empty_catno_search_falls_back_to_freetext():
     rachel = {"id": 5001, "title": "Cantor - Songs", "catno": "R-1",
               "label": ["Rachel Recordings"], "year": "1955", "country": "US"}
@@ -159,3 +246,53 @@ def test_catno_empty_catno_search_falls_back_to_freetext():
     assert any("q" in c for c in calls)
     top = r.get_json()["q0"]["result"][0]
     assert top["id"] == "release/5001" and top["match"] is True
+
+
+def test_catno_weak_strict_hits_still_freetext_merges():
+    # The "Pathé 03673" case: strict catno= search returns noise (wrong catno),
+    # so the right pressing must still be found via the free-text merge.
+    noise = {"id": 9, "title": "Someone - Other", "catno": "ABC-1",
+             "label": ["Whatever"], "year": "1990", "country": "DE"}
+    pathe = {"id": 22263097, "title": "Jennie Goldstein - The Lost Youth",
+             "catno": "03673", "label": ["Pathé Actuelle"],
+             "year": "1924", "country": "US"}
+    calls = []
+
+    def fake_get(path, params=None):
+        calls.append(dict(params or {}))
+        if path != "/database/search":
+            return None
+        if "catno" in params and "q" not in params:
+            return {"results": [noise]}        # strict catno= returns noise only
+        return {"results": [pathe]}            # free-text finds the real one
+
+    import unittest.mock as mock
+    with mock.patch.object(recon_discogs, "discogs_get", side_effect=fake_get):
+        recon_discogs._release_cache.clear()
+        client = recon_discogs.app.test_client()
+        q = {"q0": {"query": "Pathe 03673", "type": "catno"}}
+        r = client.post("/reconcile", data={"queries": json.dumps(q)})
+    assert any("q" in c for c in calls)            # free-text merge happened
+    top = r.get_json()["q0"]["result"][0]
+    assert top["id"] == "release/22263097" and top["match"] is True
+
+
+def test_catno_strong_strict_hits_skip_freetext():
+    # When the strict catno= search already nails it, don't spend an extra call.
+    good = {"id": 5001, "title": "Cantor - Songs", "catno": "R-1",
+            "label": ["Rachel Recordings"], "year": "1955", "country": "US"}
+    calls = []
+
+    def fake_get(path, params=None):
+        calls.append(dict(params or {}))
+        if path != "/database/search":
+            return None
+        return {"results": [good]}
+
+    import unittest.mock as mock
+    with mock.patch.object(recon_discogs, "discogs_get", side_effect=fake_get):
+        recon_discogs._release_cache.clear()
+        client = recon_discogs.app.test_client()
+        q = {"q0": {"query": "R-1", "type": "catno"}}
+        client.post("/reconcile", data={"queries": json.dumps(q)})
+    assert not any("q" in c for c in calls)        # no free-text fallback needed
